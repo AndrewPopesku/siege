@@ -1,11 +1,11 @@
-"""FastAPI server — runs all 5 agents in parallel, then generates a report."""
+"""FastAPI server — phased orchestration: Recon → Attack → Validate → Report."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import logging
-import queue
+import re
 import uuid
 from typing import AsyncGenerator
 
@@ -19,28 +19,14 @@ from google.genai import types
 from pydantic import BaseModel
 from sse_starlette.sse import EventSourceResponse
 
-from .agent import (
-    recon_agent,
-    sqli_agent,
-    xss_agent,
-    auth_agent,
-    ssrf_agent,
-    report_agent,
-)
+from .agents.executors import EXECUTOR_AGENTS, RECON_AGENTS
+from .agents.validator import validator_agent
+from .agents.reporter import reporter_agent
+from .findings import Finding, ScanReport, Severity
 
 load_dotenv()
 
 logger = logging.getLogger(__name__)
-
-# ── Agent registry ──────────────────────────────────────────────────────────
-
-AGENTS = [
-    {"agent": recon_agent, "frontend_id": "recon", "name": "Recon Scanner"},
-    {"agent": sqli_agent, "frontend_id": "sqli", "name": "SQL Injection Probe"},
-    {"agent": xss_agent, "frontend_id": "xss", "name": "XSS Scanner"},
-    {"agent": auth_agent, "frontend_id": "auth", "name": "Auth Auditor"},
-    {"agent": ssrf_agent, "frontend_id": "ssrf", "name": "SSRF Detector"},
-]
 
 # ── FastAPI app ─────────────────────────────────────────────────────────────
 
@@ -77,17 +63,15 @@ def _extract_text(content: types.Content | None) -> str:
     return "".join(p.text or "" for p in content.parts if hasattr(p, "text"))
 
 
-# ── Per-agent runner ────────────────────────────────────────────────────────
+# ── Single agent runner ────────────────────────────────────────────────────
 
 async def _run_single_agent(
     agent_def: dict,
     event_queue: asyncio.Queue,
     log_queue: asyncio.Queue,
+    phase: str = "attack",
 ) -> str:
-    """Run one sub-agent to completion, pushing SSE events into event_queue.
-
-    Returns the agent's final text output (findings).
-    """
+    """Run one agent to completion, pushing SSE events. Returns final text output."""
     fe_id = agent_def["frontend_id"]
     agent = agent_def["agent"]
 
@@ -100,11 +84,11 @@ async def _run_single_agent(
         app_name="siege", user_id=user_id, session_id=session_id,
     )
 
-    # Signal agent start
     await event_queue.put(json.dumps({
         "type": "agent_start",
         "agent_id": fe_id,
         "name": agent_def["name"],
+        "phase": phase,
     }))
 
     message = types.Content(
@@ -158,7 +142,6 @@ async def _run_single_agent(
 
             # Tool responses
             for fr in event.get_function_responses():
-                # Drain logs accumulated during tool execution
                 while not log_queue.empty():
                     try:
                         msg = log_queue.get_nowait()
@@ -218,7 +201,6 @@ async def _run_single_agent(
             "message": f"Error: {e}",
         }))
 
-    # Mark agent complete
     has_vuln = any(
         kw in final_text.lower()
         for kw in ["vulnerability", "vuln", "critical", "high", "missing", "exposed", "weak"]
@@ -228,42 +210,83 @@ async def _run_single_agent(
         "type": "agent_complete",
         "agent_id": fe_id,
         "found_vulnerability": has_vuln,
+        "phase": phase,
     }))
 
     return final_text
 
 
-# ── Report generation ───────────────────────────────────────────────────────
+def _extract_json_findings(text: str) -> list[dict]:
+    """Extract JSON findings array from agent output."""
+    # Look for ```json ... ``` blocks
+    match = re.search(r'```json\s*([\s\S]*?)```', text)
+    if match:
+        try:
+            data = json.loads(match.group(1).strip())
+            if isinstance(data, list):
+                return data
+        except json.JSONDecodeError:
+            pass
+    # Try parsing the whole text as JSON
+    try:
+        data = json.loads(text.strip())
+        if isinstance(data, list):
+            return data
+    except json.JSONDecodeError:
+        pass
+    return []
 
-async def _generate_report(findings: dict[str, str]) -> str:
-    """Use the report agent to compile a final report from all agent findings."""
+
+def _parse_findings(raw_findings: list[dict], agent_id: str) -> list[Finding]:
+    """Convert raw JSON findings into Finding objects."""
+    findings = []
+    for raw in raw_findings:
+        try:
+            findings.append(Finding(
+                title=raw.get("title", "Unknown Finding"),
+                severity=Severity(raw.get("severity", "Info")),
+                vuln_type=raw.get("vuln_type", "info_disclosure"),
+                description=raw.get("description", ""),
+                evidence=raw.get("evidence", ""),
+                remediation=raw.get("remediation", ""),
+                endpoint=raw.get("endpoint", ""),
+                parameter=raw.get("parameter", ""),
+                payload=raw.get("payload", ""),
+                agent_id=agent_id,
+            ))
+        except (ValueError, KeyError) as e:
+            logger.warning(f"Skipping malformed finding from {agent_id}: {e}")
+    return findings
+
+
+# ── LLM-based validation ──────────────────────────────────────────────────
+
+async def _run_validator(all_findings: list[Finding], event_queue: asyncio.Queue) -> tuple[list[Finding], list[Finding]]:
+    """Run the validator agent to cross-check findings."""
+    await event_queue.put(json.dumps({
+        "type": "phase_start",
+        "phase": "validation",
+        "message": "Validating findings...",
+    }))
+
+    findings_text = json.dumps([f.to_dict() for f in all_findings], indent=2)
+
     session_service = InMemorySessionService()
-    runner = Runner(
-        agent=report_agent, app_name="siege", session_service=session_service,
-    )
-
+    runner = Runner(agent=validator_agent, app_name="siege", session_service=session_service)
     user_id = f"user-{uuid.uuid4().hex[:8]}"
     session_id = f"session-{uuid.uuid4().hex[:8]}"
-    await session_service.create_session(
-        app_name="siege", user_id=user_id, session_id=session_id,
-    )
-
-    findings_text = "\n\n".join(
-        f"=== {name} ===\n{text}" for name, text in findings.items() if text
-    )
+    await session_service.create_session(app_name="siege", user_id=user_id, session_id=session_id)
 
     message = types.Content(
         role="user",
         parts=[types.Part.from_text(
-            text=f"Compile a security report from these agent findings:\n\n{findings_text}"
+            text=f"Validate these {len(all_findings)} security findings:\n\n{findings_text}"
         )],
     )
 
     final_text = ""
     async for event in runner.run_async(
-        user_id=user_id,
-        session_id=session_id,
-        new_message=message,
+        user_id=user_id, session_id=session_id, new_message=message,
         run_config=RunConfig(streaming_mode=StreamingMode.NONE),
     ):
         if event.content and not event.partial:
@@ -271,95 +294,248 @@ async def _generate_report(findings: dict[str, str]) -> str:
             if text:
                 final_text = text
 
-    return final_text
+    # Parse validator output
+    validated = []
+    rejected = []
+    match = re.search(r'```json\s*([\s\S]*?)```', final_text)
+    if match:
+        try:
+            result = json.loads(match.group(1).strip())
+            validated = _parse_findings(result.get("validated", []), "validator")
+            rejected_raw = result.get("rejected", [])
+            for r in rejected_raw:
+                try:
+                    rejected.append(Finding(
+                        title=r.get("title", "Unknown"),
+                        severity=Severity(r.get("severity", "Info")),
+                        vuln_type=r.get("vuln_type", "info_disclosure"),
+                        description=r.get("reason", "Rejected during validation"),
+                        evidence="",
+                        remediation="",
+                    ))
+                except (ValueError, KeyError):
+                    pass
+        except json.JSONDecodeError:
+            logger.warning("Validator output not parseable, passing all findings through")
+            validated = all_findings
+
+    if not validated and all_findings:
+        # Fallback: if validator fails, pass all findings through
+        validated = all_findings
+
+    await event_queue.put(json.dumps({
+        "type": "phase_complete",
+        "phase": "validation",
+        "validated_count": len(validated),
+        "rejected_count": len(rejected),
+    }))
+
+    return validated, rejected
 
 
-# ── Main scan orchestrator ──────────────────────────────────────────────────
+# ── Report generation ──────────────────────────────────────────────────────
+
+async def _generate_report(report: ScanReport, event_queue: asyncio.Queue) -> str:
+    """Use the reporter agent to compile a professional report."""
+    await event_queue.put(json.dumps({
+        "type": "phase_start",
+        "phase": "reporting",
+        "message": "Generating report...",
+    }))
+
+    findings_text = json.dumps(report.to_dict(), indent=2)
+
+    session_service = InMemorySessionService()
+    runner = Runner(agent=reporter_agent, app_name="siege", session_service=session_service)
+    user_id = f"user-{uuid.uuid4().hex[:8]}"
+    session_id = f"session-{uuid.uuid4().hex[:8]}"
+    await session_service.create_session(app_name="siege", user_id=user_id, session_id=session_id)
+
+    message = types.Content(
+        role="user",
+        parts=[types.Part.from_text(
+            text=f"Generate a professional security report from these validated findings:\n\n{findings_text}"
+        )],
+    )
+
+    final_text = ""
+    async for event in runner.run_async(
+        user_id=user_id, session_id=session_id, new_message=message,
+        run_config=RunConfig(streaming_mode=StreamingMode.NONE),
+    ):
+        if event.content and not event.partial:
+            text = _extract_text(event.content)
+            if text:
+                final_text = text
+
+    await event_queue.put(json.dumps({
+        "type": "phase_complete",
+        "phase": "reporting",
+    }))
+
+    return final_text if final_text else report.to_markdown()
+
+
+# ── Drain helper ───────────────────────────────────────────────────────────
+
+async def _drain_queue(queue: asyncio.Queue) -> list[str]:
+    """Drain all items from a queue."""
+    items = []
+    while not queue.empty():
+        try:
+            items.append(queue.get_nowait())
+        except asyncio.QueueEmpty:
+            break
+    return items
+
+
+# ── Main scan orchestrator ─────────────────────────────────────────────────
 
 async def _run_scan(target_url: str) -> AsyncGenerator[str, None]:
-    """Run all 5 agents in parallel, then generate a final report."""
+    """Phased orchestration: Recon → Attack → Validate → Report."""
     event_queue: asyncio.Queue = asyncio.Queue()
     log_queue: asyncio.Queue = asyncio.Queue()
 
-    # Attach log handler for Daytona tool logs
     tools_logger = logging.getLogger("siege.tools")
     log_handler = QueueLogHandler(log_queue)
     log_handler.setLevel(logging.INFO)
     tools_logger.addHandler(log_handler)
 
-    # Launch all agents concurrently
-    tasks = [
-        asyncio.create_task(_run_single_agent(agent_def, event_queue, log_queue))
-        for agent_def in AGENTS
-    ]
+    all_findings: list[Finding] = []
 
-    # Yield events as they come in while agents are running
     try:
-        while True:
-            # Check if all tasks are done
-            all_done = all(t.done() for t in tasks)
+        # ── Phase 1: Reconnaissance ────────────────────────────────────
+        yield json.dumps({
+            "type": "phase_start",
+            "phase": "recon",
+            "message": "Phase 1: Reconnaissance — mapping attack surface",
+        })
 
-            # Drain all available events
-            while not event_queue.empty():
-                try:
-                    data = event_queue.get_nowait()
-                    yield data
-                except asyncio.QueueEmpty:
-                    break
+        recon_tasks = [
+            asyncio.create_task(
+                _run_single_agent(agent_def, event_queue, log_queue, phase="recon")
+            )
+            for agent_def in RECON_AGENTS
+        ]
 
-            if all_done:
-                # Final drain
-                while not event_queue.empty():
-                    try:
-                        data = event_queue.get_nowait()
-                        yield data
-                    except asyncio.QueueEmpty:
-                        break
-                break
-
-            # Wait briefly for more events
+        while not all(t.done() for t in recon_tasks):
+            for data in await _drain_queue(event_queue):
+                yield data
             try:
                 data = await asyncio.wait_for(event_queue.get(), timeout=0.5)
                 yield data
             except asyncio.TimeoutError:
                 continue
 
+        for data in await _drain_queue(event_queue):
+            yield data
+
+        # Parse recon findings
+        for agent_def, task in zip(RECON_AGENTS, recon_tasks):
+            try:
+                text = task.result()
+                raw = _extract_json_findings(text)
+                findings = _parse_findings(raw, agent_def["frontend_id"])
+                all_findings.extend(findings)
+            except Exception as e:
+                logger.error(f"Recon agent failed: {e}")
+
+        yield json.dumps({
+            "type": "phase_complete",
+            "phase": "recon",
+            "findings_count": len(all_findings),
+        })
+
+        # ── Phase 2: Attack (executors in parallel) ────────────────────
+        yield json.dumps({
+            "type": "phase_start",
+            "phase": "attack",
+            "message": f"Phase 2: Attack — launching {len(EXECUTOR_AGENTS)} executors in parallel",
+        })
+
+        attack_tasks = [
+            asyncio.create_task(
+                _run_single_agent(agent_def, event_queue, log_queue, phase="attack")
+            )
+            for agent_def in EXECUTOR_AGENTS
+        ]
+
+        while not all(t.done() for t in attack_tasks):
+            for data in await _drain_queue(event_queue):
+                yield data
+            try:
+                data = await asyncio.wait_for(event_queue.get(), timeout=0.5)
+                yield data
+            except asyncio.TimeoutError:
+                continue
+
+        for data in await _drain_queue(event_queue):
+            yield data
+
+        # Parse attack findings
+        for agent_def, task in zip(EXECUTOR_AGENTS, attack_tasks):
+            try:
+                text = task.result()
+                raw = _extract_json_findings(text)
+                findings = _parse_findings(raw, agent_def["frontend_id"])
+                all_findings.extend(findings)
+            except Exception as e:
+                logger.error(f"Executor {agent_def['frontend_id']} failed: {e}")
+
+        yield json.dumps({
+            "type": "phase_complete",
+            "phase": "attack",
+            "findings_count": len(all_findings),
+        })
+
+        # ── Phase 3: Validation ────────────────────────────────────────
+        yield json.dumps({
+            "type": "phase_start",
+            "phase": "validation",
+            "message": f"Phase 3: Validation — cross-checking {len(all_findings)} findings",
+        })
+
+        validated, rejected = await _run_validator(all_findings, event_queue)
+
+        for data in await _drain_queue(event_queue):
+            yield data
+
+        # ── Phase 4: Reporting ─────────────────────────────────────────
+        report = ScanReport(
+            target_url=target_url,
+            findings=all_findings,
+            validated_findings=validated,
+            rejected_findings=rejected,
+        )
+
+        yield json.dumps({
+            "type": "phase_start",
+            "phase": "reporting",
+            "message": f"Phase 4: Report — compiling {len(validated)} validated findings",
+        })
+
+        report_text = await _generate_report(report, event_queue)
+
+        for data in await _drain_queue(event_queue):
+            yield data
+
+        # ── Emit final results ─────────────────────────────────────────
+        yield json.dumps({
+            "type": "final_report",
+            "content": report_text,
+            "structured": report.to_dict(),
+        })
+        yield json.dumps({"type": "scan_complete"})
+
     finally:
         tools_logger.removeHandler(log_handler)
 
-    # Collect findings from all agents
-    findings: dict[str, str] = {}
-    for agent_def, task in zip(AGENTS, tasks):
-        try:
-            findings[agent_def["name"]] = task.result()
-        except Exception as e:
-            findings[agent_def["name"]] = f"Agent failed: {e}"
 
-    # Generate consolidated report
-    yield json.dumps({
-        "type": "log",
-        "agent_id": "recon",
-        "message": "Generating final report...",
-    })
-
-    try:
-        report = await _generate_report(findings)
-    except Exception as e:
-        logger.error(f"Report generation failed: {e}", exc_info=True)
-        # Fallback: concatenate findings
-        report = "\n\n".join(
-            f"## {name}\n{text}" for name, text in findings.items() if text
-        )
-
-    yield json.dumps({"type": "final_report", "content": report})
-    yield json.dumps({"type": "scan_complete"})
-
-
-# ── Endpoints ───────────────────────────────────────────────────────────────
+# ── Endpoints ──────────────────────────────────────────────────────────────
 
 @app.post("/api/scan")
 async def start_scan(request: ScanRequest):
-    """Start a scan and return SSE stream of events."""
+    """Start a phased scan and return SSE stream."""
 
     async def event_generator():
         try:

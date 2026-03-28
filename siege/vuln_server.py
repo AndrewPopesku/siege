@@ -9,6 +9,9 @@ This server has deliberate vulnerabilities:
 - Weak cookie settings
 - Open redirect
 - SSRF-like URL fetch endpoint
+- Command injection (simulated)
+- Path traversal
+- Information disclosure
 """
 
 SERVER_CODE = r'''
@@ -145,14 +148,19 @@ class VulnHandler(BaseHTTPRequestHandler):
             "/admin": self.admin,
             "/dashboard": self.dashboard,
             "/api/users": self.api_users,
+            "/api/config": self.api_config,
             "/redirect": self.open_redirect,
             "/fetch": self.fetch_url,
+            "/ping": self.ping,
+            "/download": self.download,
             "/robots.txt": self.robots,
             "/.env": self.dot_env,
             "/.git/config": self.git_config,
             "/server-status": self.server_status,
             "/phpinfo.php": self.phpinfo,
             "/product": self.product,
+            "/debug": self.debug_endpoint,
+            "/backup": self.backup_endpoint,
         }
 
         handler = routes.get(path, self.not_found)
@@ -572,6 +580,154 @@ class VulnHandler(BaseHTTPRequestHandler):
                 <tr><td style="font-weight:600">open_basedir</td><td>no value</td></tr>
               </tbody>
             </table>
+          </div>
+        </div>"""))
+
+    def ping(self, params):
+        host = params.get("host", [""])[0]
+        # VULN: command injection (simulated) — reflects the command
+        if host:
+            # Simulate command execution output
+            import subprocess
+            try:
+                result = subprocess.run(
+                    f"echo 'PING {host}: 56 data bytes' && echo '64 bytes from {host}: icmp_seq=1 ttl=64 time=0.1ms'",
+                    shell=True, capture_output=True, text=True, timeout=5
+                )
+                output = result.stdout
+            except Exception:
+                output = f"PING {host}: 56 data bytes\n64 bytes from {host}: icmp_seq=1 ttl=64 time=0.1ms"
+            self.send_html(200, page("Network Ping", f"""
+            <div class="container">
+              <div class="card">
+                <h2>Network Ping Tool</h2>
+                <form action="/ping" style="display:flex;gap:.5rem">
+                  <input name="host" value="{host}" placeholder="Enter hostname or IP">
+                  <button class="btn" type="submit">Ping</button>
+                </form>
+              </div>
+              <div class="card">
+                <h2>Result</h2>
+                <div style="background:#2d3748;color:#e2e8f0;padding:1rem;border-radius:8px;font-family:monospace;font-size:.85rem;white-space:pre">{output}</div>
+              </div>
+            </div>"""))
+        else:
+            self.send_html(200, page("Network Ping", """
+            <div class="container">
+              <div class="card">
+                <h2>Network Ping Tool</h2>
+                <p style="color:#718096;margin-bottom:1rem">Test connectivity to a host.</p>
+                <form action="/ping" style="display:flex;gap:.5rem">
+                  <input name="host" placeholder="Enter hostname or IP (e.g. 8.8.8.8)">
+                  <button class="btn" type="submit">Ping</button>
+                </form>
+              </div>
+            </div>"""))
+
+    def download(self, params):
+        file_path = params.get("file", [""])[0]
+        # VULN: path traversal — no sanitization of file parameter
+        if file_path:
+            # Simulate file read with known files
+            known_files = {
+                "report.pdf": "Binary PDF content (simulated)",
+                "invoice.csv": "id,amount,date\\n1,100.00,2026-01-15\\n2,250.00,2026-02-20",
+                "../../../etc/passwd": "root:x:0:0:root:/root:/bin/bash\\ndaemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\\nwww-data:x:33:33:www-data:/var/www:/usr/sbin/nologin",
+                "../../.env": "DB_HOST=localhost\\nDB_PASS=supersecret123\\nAPI_KEY=sk-1234567890",
+            }
+            content = known_files.get(file_path)
+            if content or ".." in file_path:
+                if not content:
+                    content = f"File contents of: {file_path}\\n(Path traversal detected — server attempted to read this path)"
+                self.send_html(200, page("Download", f"""
+                <div class="container">
+                  <div class="card" style="border-left:4px solid #e53e3e">
+                    <h2>File Contents: {file_path}</h2>
+                    <div style="background:#2d3748;color:#e2e8f0;padding:1rem;border-radius:8px;font-family:monospace;font-size:.85rem;white-space:pre">{content}</div>
+                  </div>
+                </div>"""))
+            else:
+                self.send_error_page(404, f"File not found: {file_path}")
+        else:
+            self.send_html(200, page("Downloads", """
+            <div class="container">
+              <div class="card">
+                <h2>Available Downloads</h2>
+                <table class="table">
+                  <thead><tr><th>File</th><th>Size</th><th>Action</th></tr></thead>
+                  <tbody>
+                    <tr><td>report.pdf</td><td>2.1 MB</td><td><a href="/download?file=report.pdf" class="btn" style="padding:.25rem .75rem;font-size:.8rem">Download</a></td></tr>
+                    <tr><td>invoice.csv</td><td>450 KB</td><td><a href="/download?file=invoice.csv" class="btn" style="padding:.25rem .75rem;font-size:.8rem">Download</a></td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>"""))
+
+    def api_config(self, params):
+        # VULN: sensitive configuration disclosure
+        self.send_json(200, {
+            "app": {
+                "name": "NovaMart",
+                "version": "2.1.0",
+                "environment": "production",
+                "debug": True,
+            },
+            "database": {
+                "host": "db.internal.novamart.com",
+                "port": 3306,
+                "name": "novamart_prod",
+                "user": "app_user",
+            },
+            "redis": {
+                "host": "redis.internal.novamart.com",
+                "port": 6379,
+            },
+            "api_keys": {
+                "stripe": "sk_live_abc123...",
+                "sendgrid": "SG.xxxx...",
+            },
+            "cors": {
+                "allowed_origins": ["*"],
+            },
+        })
+
+    def debug_endpoint(self, params):
+        # VULN: debug endpoint exposed in production
+        import platform
+        self.send_json(200, {
+            "debug": True,
+            "python_version": platform.python_version(),
+            "platform": platform.platform(),
+            "environment_variables": {
+                "PATH": os.environ.get("PATH", ""),
+                "HOME": os.environ.get("HOME", ""),
+                "USER": os.environ.get("USER", ""),
+            },
+            "process_info": {
+                "pid": os.getpid(),
+                "cwd": os.getcwd(),
+            },
+        })
+
+    def backup_endpoint(self, params):
+        # VULN: backup file accessible
+        self.send_html(200, page("Backup", """
+        <div class="container">
+          <div class="card" style="border-left:4px solid #f6ad55">
+            <h2>Database Backup</h2>
+            <p style="color:#718096;margin-bottom:1rem">Latest backup information:</p>
+            <table class="table">
+              <tbody>
+                <tr><td style="font-weight:600">Last Backup</td><td>2026-03-27 03:00:00 UTC</td></tr>
+                <tr><td style="font-weight:600">Size</td><td>4.2 GB</td></tr>
+                <tr><td style="font-weight:600">Location</td><td>s3://novamart-backups/prod/db-20260327.sql.gz</td></tr>
+                <tr><td style="font-weight:600">Encryption</td><td>None (plain SQL)</td></tr>
+              </tbody>
+            </table>
+            <div style="margin-top:1rem;display:flex;gap:.75rem">
+              <button class="btn">Download Latest</button>
+              <button class="btn btn-outline">View History</button>
+            </div>
           </div>
         </div>"""))
 

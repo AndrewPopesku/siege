@@ -97,13 +97,18 @@ def create_sandbox(tool_context: ToolContext) -> dict:
                 "/admin - Admin panel (no auth check!)",
                 "/dashboard?role=user - Dashboard (test parameter tampering)",
                 "/api/users - User API (no auth, info disclosure)",
+                "/api/config - App configuration (info disclosure)",
                 "/fetch?url=URL - URL fetcher (test SSRF here)",
+                "/ping?host=HOST - Ping tool (test command injection)",
+                "/download?file=FILE - File download (test path traversal)",
                 "/redirect?url=URL - Redirector (test open redirect)",
                 "/robots.txt - Robots file",
                 "/.env - Exposed environment file",
                 "/.git/config - Exposed git config",
                 "/server-status - Server status page",
                 "/phpinfo.php - PHP info (simulated)",
+                "/debug - Debug endpoint (info disclosure)",
+                "/backup - Backup info (info disclosure)",
             ],
         }
     except Exception as e:
